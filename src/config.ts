@@ -3,7 +3,8 @@
  *
  *   ~/.config/streamdeck-code-companion/bridge.json
  *   { "host": "127.0.0.1", "port": 8765, "token": "optional-shared-secret",
- *     "factoryPatterns": ["\\barchon\\b"] }
+ *     "factoryPatterns": ["\\barchon\\b"],
+ *     "factoryStatusCommand": "archon workflow status --all --json", "factoryPollSec": 15 }
  *
  * Defaults bind to loopback, which is correct for local sessions and for SSH
  * reverse tunnels (the remote forwards its own localhost back to this Mac). For
@@ -26,9 +27,24 @@ export type BridgeConfig = {
 	 * "factory" state instead of plain "shell" (e.g. an Archon software-factory run).
 	 */
 	factoryPatterns: string[];
+	/**
+	 * Shell command that prints the factory's live runs as JSON: `{ "runs": [{ "status":
+	 * "running", "codebase_name": "org/repo", "output_root": "..." }] }`. A key whose own
+	 * session is finished shows "factory" while its repository has a running run. "" turns
+	 * the watcher off.
+	 */
+	factoryStatusCommand: string;
+	/** Seconds between two runs of `factoryStatusCommand` (minimum 5). */
+	factoryPollSec: number;
 };
 
-const DEFAULTS: BridgeConfig = { host: "127.0.0.1", port: 8765, factoryPatterns: ["\\barchon\\b"] };
+const DEFAULTS: BridgeConfig = {
+	host: "127.0.0.1",
+	port: 8765,
+	factoryPatterns: ["\\barchon\\b"],
+	factoryStatusCommand: "archon workflow status --all --json",
+	factoryPollSec: 15
+};
 
 export function configPath(): string {
 	return join(homedir(), ".config", "streamdeck-code-companion", "bridge.json");
@@ -43,7 +59,11 @@ export function loadConfig(): BridgeConfig {
 			token: typeof parsed.token === "string" && parsed.token.length ? parsed.token : undefined,
 			factoryPatterns: Array.isArray(parsed.factoryPatterns)
 				? parsed.factoryPatterns.filter((p): p is string => typeof p === "string" && p.length > 0)
-				: DEFAULTS.factoryPatterns
+				: DEFAULTS.factoryPatterns,
+			factoryStatusCommand:
+				typeof parsed.factoryStatusCommand === "string" ? parsed.factoryStatusCommand.trim() : DEFAULTS.factoryStatusCommand,
+			factoryPollSec:
+				typeof parsed.factoryPollSec === "number" && parsed.factoryPollSec >= 5 ? parsed.factoryPollSec : DEFAULTS.factoryPollSec
 		};
 	} catch {
 		return { ...DEFAULTS };

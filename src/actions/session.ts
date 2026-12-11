@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
+import { win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import streamDeck, { action, type DidReceiveSettingsEvent, type KeyDownEvent, type SendToPluginEvent, SingletonAction, type WillAppearEvent, type WillDisappearEvent } from "@elgato/streamdeck";
 
-import { attach, detach, getHostApp, type KeyOptions } from "../keys";
+import { attach, detach, getHostApp, getHostCwd, type KeyOptions } from "../keys";
 import { DATASOURCE, ensureAnimationsDir, menuItems, refresh } from "../animations";
 
 /** Reveal a folder in the OS file manager (Finder / Explorer / xdg). */
@@ -18,6 +20,63 @@ function openFolder(dir: string): void {
 	} catch (err) {
 		log.error(`failed to open ${dir}`, err);
 	}
+}
+
+type Log = ReturnType<typeof streamDeck.logger.createScope>;
+
+function run(cmd: string, args: string[], log: Log): void {
+	try {
+		const child = spawn(cmd, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+		let stderr = "";
+		child.stderr?.on("data", (d: Buffer) => (stderr += d.toString()));
+		child.on("error", (err) => log.error(`${cmd} spawn error: ${err}`));
+		child.on("exit", (code) => log.debug(`${cmd} exited code=${code}${stderr ? ` stderr=${stderr.trim()}` : ""}`));
+	} catch (err) {
+		log.error(`failed to run ${cmd}`, err);
+	}
+}
+
+/**
+ * Windows press-to-focus.
+ * - VS Code sessions (or any session whose folder we know and whose host is
+ *   unknown): `code <folder>` brings forward the VS Code window that has that
+ *   folder open, or opens it.
+ * - Anything else (Windows Terminal, or the Focus-on-press override, taken as a
+ *   process name): activate that process's main window.
+ */
+function focusWindows(name: string, override: string, log: Log): void {
+	const app = (override || (name ? getHostApp(name) : "") || "").trim();
+	const cwd = name ? getHostCwd(name) : undefined;
+	const isCode = /^(vscode|code|visual studio code)$/i.test(app);
+	const script = fileURLToPath(new URL("../focus-window.ps1", import.meta.url));
+	const ps = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script];
+
+	if (isCode || !app) {
+		// Match the open VS Code window by workspace name: the session folder first,
+		// then its parents (the window may have a parent folder open), then the key name.
+		const titles: string[] = [];
+		if (cwd) {
+			let dir = cwd.replace(/[\\/]+$/, "");
+			for (let i = 0; i < 4 && dir; i++) {
+				const base = win32.basename(dir);
+				if (base && !base.endsWith(":")) titles.push(base);
+				const parent = win32.dirname(dir);
+				if (parent === dir) break;
+				dir = parent;
+			}
+		}
+		if (name) titles.push(name);
+		log.debug(`onKeyDown(win): focus VS Code window matching ${JSON.stringify(titles)}`);
+		run("powershell.exe", [...ps, "-Process", "Code", "-Titles", titles.join("|")], log);
+		return;
+	}
+	if (!app) {
+		log.debug(`onKeyDown(win): no focus target yet for "${name}"`);
+		return;
+	}
+	const proc = app.replace(/\.exe$/i, "");
+	log.debug(`onKeyDown(win): focus first window of "${proc}"`);
+	run("powershell.exe", [...ps, "-Process", proc, "-AnyWindow"], log);
 }
 
 /**
@@ -111,6 +170,10 @@ export class ClaudeSession extends SingletonAction<SessionSettings> {
 		const { name, focusApp } = ev.payload.settings;
 		// Manual override wins; otherwise use the app auto-detected from hook events.
 		const override = (focusApp ?? "").trim();
+		if (process.platform === "win32") {
+			focusWindows(name?.trim() ?? "", override, log);
+			return;
+		}
 		const app = override || (name ? getHostApp(name.trim()) : undefined);
 		if (!app) {
 			log.debug(`onKeyDown: no focus target yet for "${name ?? ""}" (no override, host app not learned)`);

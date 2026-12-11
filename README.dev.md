@@ -25,22 +25,34 @@ sleep | offline | error`):
 
 | Hook event | State |
 |------------|-------|
-| `UserPromptSubmit`, `PreToolUse`, `PostToolUse` | `busy` |
+| `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure` | `busy` |
+| `PreToolUse` for `AskUserQuestion` / `ExitPlanMode` | `question` |
 | `PreToolUse` on `Bash`/`PowerShell` | `shell`, or `factory` if the command matches `factoryPatterns` |
 | `PostToolUse` on a *background* factory command | stays `factory` (otherwise `busy`) |
-| `SubagentStart` / `SubagentStop` | no state change; drives the sub-agent count badge |
 | `Notification` (`permission_prompt` / `elicitation_dialog`) | `question` |
-| `Stop`, `SessionStart` | `idle` |
-| `Notification` (`idle_prompt`) | `sleep` |
-| `StopFailure`, `PostToolUseFailure` | `error` |
+| `Stop`, `StopFailure`, `SessionStart`, `Notification` (`idle_prompt`) | `idle` |
 | `SessionEnd` | `offline` |
 
 `shell` renders as plain busy for its first `SHELL_GRACE_MS` (800 ms, `keys.ts`) so
 the many sub-second Bash calls don't flicker the prompt. The busy-timeout watchdog
-covers `shell` but deliberately not `factory` (factory runs take hours). The sub-agent
-count is a per-name id set in `keys.ts`, cleared whenever the state goes to
-`idle`/`sleep`/`offline`, and overlaid on any built-in image by `withSubagentBadge()`
-(custom animations don't get the badge).
+covers `shell` but deliberately not `factory` (factory runs take hours).
+
+`SubagentStart` / `SubagentStop` are counted per key in `bridge.ts`: while any subagent
+is running the key shows `busy` even after the main turn's `Stop`, unless the main
+session is waiting on a `question`. A subagent with no events for 15 minutes is
+dropped. The same events feed the count badge in `keys.ts`, overlaid on any built-in
+image by `withSubagentBadge()` (custom animations don't get the badge).
+
+The factory watcher (`pollFactory` in `bridge.ts`) runs `factoryStatusCommand` every
+`factoryPollSec` seconds and keeps the set of repositories with a `running` run, matched
+to a key by name (last segment of `codebase_name`, or the folder behind
+`output_root/source`) or by the session's cwd. `displayState()` returns `factory` for a
+key whose own state is idle, sleep, offline or unknown while its repository is in that
+set; keys are repainted only when that answer changes. After three failed checks it
+backs off to one every 5 minutes.
+
+`setState()` remembers the state of a name no key watches yet, so a key bound later
+shows the session as it is.
 
 `error` is also settable directly via the `X-Claude-State` header, bypassing event
 mapping (see "Flagging errors" in the user README) — useful because a plain tool

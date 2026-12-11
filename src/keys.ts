@@ -67,7 +67,7 @@ export type KeyOptions = Partial<KeyStyles> & {
 const DEFAULT_STYLES: KeyStyles = {
 	disconnected: "robot",
 	idle: "face",
-	busy: "code",
+	busy: "scope",
 	attention: "pulse",
 	error: "smoke",
 	sleep: "zzz",
@@ -413,7 +413,13 @@ export function detach(id: string): void {
  */
 export function setState(name: string, state: SessionState): boolean {
 	const b = actionsByName.get(name);
-	if (!b || b.size === 0) return false;
+	if (!b || b.size === 0) {
+		// Nobody is watching yet, but remember it: a key bound to this name later then
+		// shows the session as it is, instead of as disconnected.
+		stateByName.set(name, state);
+		startedAtByName.set(name, Date.now());
+		return false;
+	}
 
 	// Once the turn is over (or the session gone) no sub-agent can still be running; this
 	// also self-heals the count if a SubagentStop was ever missed.
@@ -486,6 +492,18 @@ export function setHostApp(name: string, app: string): void {
 /** The auto-detected host app for `name`, if one has been learned. */
 export function getHostApp(name: string): string | undefined {
 	return hostAppByName.get(name);
+}
+
+// The session's working directory (local sessions only), so a press can open the
+// exact VS Code window for that folder on Windows.
+const cwdByName = new Map<string, string>();
+
+export function setHostCwd(name: string, cwd: string): void {
+	if (cwd) cwdByName.set(name, cwd);
+}
+
+export function getHostCwd(name: string): string | undefined {
+	return cwdByName.get(name);
 }
 
 /** Snapshot of learned host apps (for /health). */

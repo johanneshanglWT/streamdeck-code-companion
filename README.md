@@ -112,15 +112,22 @@ State changes are driven by Claude Code hooks calling a small notifier script.
   `~/.claude/hooks/` and `chmod +x` it.
 - Wire it into `~/.claude/settings.json` for these events: `UserPromptSubmit`,
   `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `SessionStart`, `SessionEnd`,
-  and — for the error/sleep states — `PostToolUseFailure` and `StopFailure`. Add
-  `SubagentStart` and `SubagentStop` for the sub-agent count badge. The shell/factory
-  states come from `PreToolUse`/`PostToolUse` on the `Bash` and `PowerShell` tools, so
-  those two hooks must not be restricted by a matcher that excludes them.
+  `PostToolUseFailure`, `StopFailure`, and `SubagentStart` / `SubagentStop` (keeps a
+  key busy while subagents are still running after the main turn ends, and drives the
+  sub-agent count badge). The shell/factory states come from `PreToolUse`/`PostToolUse`
+  on the `Bash` and `PowerShell` tools, so those two hooks must not be restricted by a
+  matcher that excludes them.
 
 A shell command that is interrupted (Esc) fires no hook, so the key stays on Shell until
-the next event — the **Busy timeout** below covers Shell too. A factory run started in
-the background (`run_in_background`) keeps showing Factory until the next tool call or
-the end of the turn.
+the next event — the **Busy timeout** below covers Shell too.
+
+**Factory running** is shown two ways. While Claude itself runs a command matching
+`factoryPatterns`, the key shows Factory for that tool call. And because a factory run
+usually outlives the turn (or is started by the factory's own scheduler), the plugin
+also asks the factory which repositories have a live run (`factoryStatusCommand`, every
+`factoryPollSec` seconds): a key that is otherwise finished or disconnected shows
+Factory for as long as its repository has a running run. A question, or Claude working
+in that session, still takes precedence.
 
 `UserPromptSubmit` is what flips a key to **busy the instant you submit** — without
 it, busy only fires once a tool runs, so think-first turns look laggy. Claude Code
@@ -196,6 +203,8 @@ in `X-Claude-State` — so a factory script can also flag itself with `X-Claude-
 | `port` | `8765` | listen port |
 | `token` | _(none)_ | require `X-Bridge-Token`; strongly advised when not on loopback |
 | `factoryPatterns` | `["\\barchon\\b"]` | case-insensitive regexes; a Bash/PowerShell command matching any shows **Factory** instead of **Shell** |
+| `factoryStatusCommand` | `archon workflow status --all --json` | shell command printing the factory's live runs as JSON; a finished key shows **Factory** while its repository has a `running` run. `""` turns it off. If `archon` is a shell script on Windows, wrap it: `"C:/Program Files/Git/bin/bash.exe" -c "$HOME/.local/bin/archon workflow status --all --json"` |
+| `factoryPollSec` | `15` | seconds between two status checks (minimum 5) |
 
 Notifier environment variables (read by `notify-streamdeck.sh`):
 

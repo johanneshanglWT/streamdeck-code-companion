@@ -47,7 +47,14 @@ url="${STREAMDECK_BRIDGE_URL:-http://127.0.0.1:8765/event}"
 # Cache the (somewhat costly) tree walk per session so only the first hook pays.
 sid="$(printf '%s' "$payload" | sed -n 's/.*"session_id"[^"]*"\([^"]*\)".*/\1/p' | head -1)"
 cache="${TMPDIR:-/tmp}/sd-claude-host-${sid:-none}"
-if [ -n "$sid" ] && [ -f "$cache" ]; then
+case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) is_windows=1 ;; *) is_windows= ;; esac
+if [ -n "$is_windows" ]; then
+	# Windows: no .app bundles to walk to; the env tells us the host instead.
+	host_app=""
+	case "${CLAUDE_CODE_ENTRYPOINT:-}" in *vscode*) host_app="vscode" ;; esac
+	[ -z "$host_app" ] && [ "${TERM_PROGRAM:-}" = "vscode" ] && host_app="vscode"
+	[ -z "$host_app" ] && [ -n "${WT_SESSION:-}" ] && host_app="WindowsTerminal"
+elif [ -n "$sid" ] && [ -f "$cache" ]; then
 	host_app="$(cat "$cache" 2>/dev/null)"
 else
 	host_app="$(detect_host_app || printf '')"

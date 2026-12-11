@@ -13,14 +13,16 @@
  *   GET  /health -> { ok, watching: [...names] }
  */
 
+import { exec } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import { hostname } from "node:os";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 
 import streamDeck from "@elgato/streamdeck";
 
-import { loadConfig } from "./config";
-import { hostApps, setHostApp, type SessionState, setState, subagentStart, subagentStop, watchedNames } from "./keys";
+import { type BridgeConfig, loadConfig } from "./config";
+import { getHostCwd, hostApps, setHostApp, setHostCwd, type SessionState, setState, subagentStart, subagentStop, watchedNames } from "./keys";
 
 const log = streamDeck.logger.createScope("bridge");
 
@@ -34,7 +36,9 @@ type HookPayload = {
 	tool_name?: string;
 	tool_input?: { command?: unknown; run_in_background?: unknown; [key: string]: unknown };
 	tool_response?: unknown;
+	/** Set on SubagentStart/SubagentStop, and on hook events fired from inside a subagent. */
 	agent_id?: string;
+	agent_type?: string;
 	// Notification subtype may arrive under one of these keys; confirmed via logs.
 	subtype?: string;
 	notification_type?: string;
@@ -82,6 +86,8 @@ function classify(payload: HookPayload): SessionState | null {
 		case "UserPromptSubmit": // turn started — go busy immediately, before any tool runs
 			return "busy";
 		case "PreToolUse": {
+			// These tools stop and wait for the user: a question dialog, or plan approval.
+			if (payload.tool_name === "AskUserQuestion" || payload.tool_name === "ExitPlanMode") return "question";
 			// A command line is running: "factory" for a software-factory run, else plain "shell".
 			// (Sub-second commands never show it — keys.ts holds busy for a short grace period.)
 			const cmd = shellCommand(payload);
@@ -97,13 +103,15 @@ function classify(payload: HookPayload): SessionState | null {
 		}
 		case "Stop":
 			return "idle";
-		case "StopFailure": // the turn ended on an API error
-		case "PostToolUseFailure": // a tool call failed
-			return "error";
+		// Failures don't get a state of their own: a key is working, finished, or asking.
+		case "StopFailure": // the turn ended on an API error — it's finished
+			return "idle";
+		case "PostToolUseFailure": // a tool failed; Claude keeps working
+			return "busy";
 		case "Notification":
 			return classifyNotification(payload);
 		default:
-			// SubagentStop, PreCompact, etc.
+			// PreCompact, etc. (SubagentStart/SubagentStop are handled by applyEvent.)
 			return null;
 	}
 }
@@ -122,7 +130,7 @@ function classifyNotification(p: HookPayload): SessionState | null {
 		case "elicitation_dialog":
 			return "question";
 		case "idle_prompt":
-			return "sleep"; // Claude has been waiting a while — doze the bot off
+			return "idle"; // waiting a while is still just "finished"
 		case "auth_success":
 			return null; // not a session state
 	}
@@ -130,7 +138,7 @@ function classifyNotification(p: HookPayload): SessionState | null {
 	// Fallback for builds that don't send notification_type.
 	const msg = `${p.message ?? ""}`.toLowerCase();
 	if (/permission|elicit|approve|confirm|allow/.test(msg)) return "question";
-	if (/waiting for your input|idle/.test(msg)) return "sleep";
+	if (/waiting for your input|idle/.test(msg)) return "idle";
 	return "question";
 }
 
@@ -139,17 +147,184 @@ function classifyNotification(p: HookPayload): SessionState | null {
  * process tree), so pressing the key can focus it. Only for local sessions — a
  * remote session's host app can't be focused on this Mac.
  */
-function captureHostApp(req: IncomingMessage, button: string): void {
-	const appHeader = req.headers["x-claude-host-app"];
-	const app = (Array.isArray(appHeader) ? appHeader[0] : appHeader)?.trim();
-	if (!app) return;
-
+function captureHostApp(req: IncomingMessage, button: string, cwd?: string): void {
 	const hostHeader = req.headers["x-claude-host"];
 	const host = (Array.isArray(hostHeader) ? hostHeader[0] : hostHeader)?.trim().toLowerCase();
 	const local = hostname().split(".")[0].toLowerCase();
 	if (host && host !== local) return;
 
-	setHostApp(button, app);
+	if (cwd) setHostCwd(button, cwd);
+
+	const appHeader = req.headers["x-claude-host-app"];
+	const app = (Array.isArray(appHeader) ? appHeader[0] : appHeader)?.trim();
+	if (app) setHostApp(button, app);
+}
+
+// --- subagent tracking -----------------------------------------------------
+// A session can finish its own turn while subagents (e.g. background agents) keep
+// working. Track the running subagents per key so the key stays "working" until
+// the last one stops, instead of showing "finished" as soon as the main turn ends.
+
+/** Forget a subagent we have heard nothing from in this long (missed SubagentStop). */
+const SUBAGENT_STALE_MS = 15 * 60_000;
+
+/** key name -> (agent_id -> last time we heard from it) */
+const subagentsByButton = new Map<string, Map<string, number>>();
+/** key name -> the state the main session itself is in (ignoring subagents) */
+const mainStateByButton = new Map<string, SessionState>();
+
+function runningSubagents(button: string): number {
+	const agents = subagentsByButton.get(button);
+	if (!agents) return 0;
+	const now = Date.now();
+	for (const [id, seen] of agents) if (now - seen > SUBAGENT_STALE_MS) agents.delete(id);
+	return agents.size;
+}
+
+/**
+ * What the key shows: a question always wins, then running subagents keep it busy. A key
+ * with nothing of its own going on (finished, or no session at all) shows "factory" while
+ * a software-factory run is live for its repository.
+ */
+function displayState(button: string): SessionState | null {
+	const main = mainStateByButton.get(button);
+	if (main === "question") return main;
+	if (main !== "offline" && runningSubagents(button) > 0) return "busy";
+	const resting = main === undefined || main === "idle" || main === "sleep" || main === "offline";
+	if (resting && factoryLive(button)) return "factory";
+	return main ?? null;
+}
+
+/**
+ * Fold an event into the per-key main/subagent bookkeeping and return the state
+ * to paint, or null to leave the key as it is.
+ */
+function applyEvent(button: string, payload: HookPayload): SessionState | null {
+	const event = payload.hook_event_name;
+	const agentId = typeof payload.agent_id === "string" && payload.agent_id ? payload.agent_id : "";
+
+	if (event === "SessionStart" || event === "SessionEnd") subagentsByButton.delete(button);
+
+	if (event === "SubagentStart" || event === "SubagentStop") {
+		if (!agentId) return null;
+		let agents = subagentsByButton.get(button);
+		if (event === "SubagentStart") {
+			if (!agents) subagentsByButton.set(button, (agents = new Map()));
+			agents.set(agentId, Date.now());
+			subagentStart(button, agentId); // the count badge
+		} else {
+			agents?.delete(agentId);
+			subagentStop(button, agentId);
+		}
+		log.debug(`${event} ${payload.agent_type ?? ""} -> "${button}" has ${runningSubagents(button)} subagent(s)`);
+		return displayState(button);
+	}
+
+	const state = classify(payload);
+
+	// An event from inside a subagent: it is alive, but it says nothing about
+	// whether the main session is waiting on the user.
+	if (agentId && event !== "Notification") {
+		const agents = subagentsByButton.get(button);
+		if (agents?.has(agentId)) agents.set(agentId, Date.now());
+		return displayState(button);
+	}
+
+	if (!state) return null;
+	mainStateByButton.set(button, state);
+	return displayState(button);
+}
+
+/** Drop subagents whose SubagentStop never arrived, and let their keys settle. */
+function pruneStaleSubagents(): void {
+	for (const button of [...subagentsByButton.keys()]) {
+		const before = subagentsByButton.get(button)?.size ?? 0;
+		if (runningSubagents(button) === before) continue;
+		const state = displayState(button);
+		if (state) setState(button, state);
+	}
+}
+
+// --- factory watcher -------------------------------------------------------
+// A software-factory run is started by the factory's own scheduler (or in the background)
+// and outlives any tool call or turn, so no hook says "still running". Ask the factory
+// itself instead: poll `factoryStatusCommand` and remember which repositories have a live run.
+
+type FactoryRun = { status?: unknown; codebase_name?: unknown; output_root?: unknown };
+
+const FACTORY_BACKOFF_MS = 5 * 60_000;
+
+/** Repository names (lower-case) with a live factory run. */
+let factoryNames = new Set<string>();
+/** Their source checkouts (normalised paths), for keys whose name isn't the folder name. */
+let factoryPaths = new Set<string>();
+/** Keys we last saw with a live run, so they can be settled when it ends. */
+const factoryShown = new Set<string>();
+let factoryFailures = 0;
+
+const normPath = (p: string): string => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+
+function factoryLive(button: string): boolean {
+	if (factoryNames.has(button.toLowerCase())) return true;
+	const cwd = getHostCwd(button);
+	return cwd !== undefined && factoryPaths.has(normPath(cwd));
+}
+
+/** Repaint the keys whose factory status changed since the last poll. */
+function applyFactoryStatus(): void {
+	const buttons = new Set([...watchedNames(), ...mainStateByButton.keys(), ...factoryShown]);
+	for (const button of buttons) {
+		const live = factoryLive(button);
+		if (live === factoryShown.has(button)) continue;
+		if (live) factoryShown.add(button);
+		else factoryShown.delete(button);
+		const state = displayState(button) ?? "offline";
+		if (setState(button, state)) log.debug(`factory ${live ? "run live" : "run ended"} -> "${button}" = ${state}`);
+	}
+}
+
+function parseFactoryRuns(stdout: string): void {
+	const start = stdout.indexOf("{");
+	const parsed = JSON.parse(start > 0 ? stdout.slice(start) : stdout) as { runs?: FactoryRun[] };
+	const names = new Set<string>();
+	const paths = new Set<string>();
+	for (const run of parsed.runs ?? []) {
+		if (run.status !== "running") continue;
+		if (typeof run.codebase_name === "string" && run.codebase_name) {
+			names.add(run.codebase_name.split("/").pop()!.toLowerCase());
+		}
+		if (typeof run.output_root === "string" && run.output_root) {
+			try {
+				const src = realpathSync(join(run.output_root, "source"));
+				paths.add(normPath(src));
+				names.add(basename(src).toLowerCase());
+			} catch {
+				// no source link (or not a factory workspace) — the codebase name has to do
+			}
+		}
+	}
+	factoryNames = names;
+	factoryPaths = paths;
+}
+
+function pollFactory(cfg: BridgeConfig): void {
+	exec(cfg.factoryStatusCommand, { timeout: 30_000, windowsHide: true, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
+		try {
+			if (err) throw new Error(`${err.message.split("\n")[0]} ${stderr.trim().slice(0, 200)}`);
+			parseFactoryRuns(stdout);
+			if (factoryFailures > 0) log.info("factory status command is answering again");
+			factoryFailures = 0;
+		} catch (e) {
+			// Keep the last known answer; say so once, and once more when backing off.
+			factoryFailures++;
+			if (factoryFailures === 1 || factoryFailures === 3) {
+				log.warn(`factory status command failed (${factoryFailures}x${factoryFailures === 3 ? ", now checking every 5 min" : ""}): ${e}`);
+			}
+		}
+		applyFactoryStatus();
+		const wait = factoryFailures >= 3 ? FACTORY_BACKOFF_MS : cfg.factoryPollSec * 1000;
+		setTimeout(() => pollFactory(cfg), wait).unref();
+	});
 }
 
 function resolveButton(req: IncomingMessage, payload: HookPayload): string {
@@ -184,17 +359,11 @@ function handleEvent(req: IncomingMessage, body: string): void {
 		return;
 	}
 
-	captureHostApp(req, button);
+	captureHostApp(req, button, payload.cwd);
 
-	// Sub-agents don't change the state; they drive a count badge on top of it.
-	if (event === "SubagentStart" || event === "SubagentStop") {
-		const id = typeof payload.agent_id === "string" ? payload.agent_id : "";
-		const seen = event === "SubagentStart" ? subagentStart(button, id) : subagentStop(button, id);
-		log.debug(`${event} "${button}"${seen ? "" : " (no key watches it)"}`);
-		return;
-	}
-
-	const state = explicitState(req) ?? classify(payload);
+	const explicit = explicitState(req);
+	if (explicit) mainStateByButton.set(button, explicit);
+	const state = explicit ?? applyEvent(button, payload);
 	if (!state) {
 		log.debug(`event ${event} (button "${button}"): no state mapping; ignored`);
 		return;
@@ -265,6 +434,9 @@ export function startBridge(): void {
 		});
 		req.on("error", (err) => log.error("request error", err));
 	});
+
+	setInterval(pruneStaleSubagents, 60_000).unref();
+	if (cfg.factoryStatusCommand) pollFactory(cfg);
 
 	server.on("error", (err) => log.error(`bridge error on ${cfg.host}:${cfg.port}`, err));
 	server.listen(cfg.port, cfg.host, () => {
