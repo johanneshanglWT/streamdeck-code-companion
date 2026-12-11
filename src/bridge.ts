@@ -14,9 +14,9 @@
  */
 
 import { exec } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, watch } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
-import { hostname } from "node:os";
+import { homedir, hostname } from "node:os";
 import { basename, join } from "node:path";
 
 import streamDeck from "@elgato/streamdeck";
@@ -184,15 +184,32 @@ function runningSubagents(button: string): number {
 /**
  * What the key shows: a question always wins, then running subagents keep it busy. A key
  * with nothing of its own going on (finished, or no session at all) shows "factory" while
- * a software-factory run is live for its repository.
+ * a software-factory run is live for its repository, else "shell" while the session still
+ * has a background shell running.
  */
 function displayState(button: string): SessionState | null {
-	const main = mainStateByButton.get(button);
+	// No hook event seen yet (e.g. the plugin just restarted): go by Claude Code's own record.
+	const main = mainStateByButton.get(button) ?? recordedState(button);
 	if (main === "question") return main;
 	if (main !== "offline" && runningSubagents(button) > 0) return "busy";
 	const resting = main === undefined || main === "idle" || main === "sleep" || main === "offline";
 	if (resting && factoryLive(button)) return "factory";
+	if (resting && main !== "offline" && backgroundShell(button)) return "shell";
 	return main ?? null;
+}
+
+/** The state last painted per key by the bridge, so background checks repaint only on a change. */
+const shownByButton = new Map<string, SessionState>();
+
+/** Repaint every key whose state moved without a hook event (factory run, background shell). */
+function settleKeys(why: string): void {
+	const buttons = new Set([...watchedNames(), ...mainStateByButton.keys(), ...shownByButton.keys(), ...recordedByButton.keys()]);
+	for (const button of buttons) {
+		const state = displayState(button) ?? "offline";
+		if ((shownByButton.get(button) ?? "offline") === state) continue;
+		shownByButton.set(button, state);
+		if (setState(button, state)) log.debug(`${why} -> "${button}" = ${state}`);
+	}
 }
 
 /**
@@ -241,7 +258,10 @@ function pruneStaleSubagents(): void {
 		const before = subagentsByButton.get(button)?.size ?? 0;
 		if (runningSubagents(button) === before) continue;
 		const state = displayState(button);
-		if (state) setState(button, state);
+		if (state) {
+			shownByButton.set(button, state);
+			setState(button, state);
+		}
 	}
 }
 
@@ -254,12 +274,17 @@ type FactoryRun = { status?: unknown; codebase_name?: unknown; output_root?: unk
 
 const FACTORY_BACKOFF_MS = 5 * 60_000;
 
-/** Repository names (lower-case) with a live factory run. */
-let factoryNames = new Set<string>();
+/**
+ * A factory item is a chain of short runs (order, stage-build, land, ...) with gaps of a
+ * few seconds between them. Keep a repository "live" this long after its last running
+ * run was seen, so the key doesn't flicker to idle and back between steps.
+ */
+const FACTORY_LINGER_MS = 45_000;
+
+/** Repository names (lower-case) with a live factory run -> when it was last seen running. */
+const factoryNames = new Map<string, number>();
 /** Their source checkouts (normalised paths), for keys whose name isn't the folder name. */
-let factoryPaths = new Set<string>();
-/** Keys we last saw with a live run, so they can be settled when it ends. */
-const factoryShown = new Set<string>();
+const factoryPaths = new Map<string, number>();
 let factoryFailures = 0;
 
 const normPath = (p: string): string => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
@@ -270,17 +295,11 @@ function factoryLive(button: string): boolean {
 	return cwd !== undefined && factoryPaths.has(normPath(cwd));
 }
 
-/** Repaint the keys whose factory status changed since the last poll. */
-function applyFactoryStatus(): void {
-	const buttons = new Set([...watchedNames(), ...mainStateByButton.keys(), ...factoryShown]);
-	for (const button of buttons) {
-		const live = factoryLive(button);
-		if (live === factoryShown.has(button)) continue;
-		if (live) factoryShown.add(button);
-		else factoryShown.delete(button);
-		const state = displayState(button) ?? "offline";
-		if (setState(button, state)) log.debug(`factory ${live ? "run live" : "run ended"} -> "${button}" = ${state}`);
-	}
+/** Stamp the repositories seen running just now and drop the ones gone for a while. */
+function rememberFactory(seen: Map<string, number>, running: Set<string>): void {
+	const now = Date.now();
+	for (const k of running) seen.set(k, now);
+	for (const [k, at] of seen) if (now - at > FACTORY_LINGER_MS) seen.delete(k);
 }
 
 function parseFactoryRuns(stdout: string): void {
@@ -303,8 +322,8 @@ function parseFactoryRuns(stdout: string): void {
 			}
 		}
 	}
-	factoryNames = names;
-	factoryPaths = paths;
+	rememberFactory(factoryNames, names);
+	rememberFactory(factoryPaths, paths);
 }
 
 function pollFactory(cfg: BridgeConfig): void {
@@ -321,10 +340,89 @@ function pollFactory(cfg: BridgeConfig): void {
 				log.warn(`factory status command failed (${factoryFailures}x${factoryFailures === 3 ? ", now checking every 5 min" : ""}): ${e}`);
 			}
 		}
-		applyFactoryStatus();
+		settleKeys("factory status");
 		const wait = factoryFailures >= 3 ? FACTORY_BACKOFF_MS : cfg.factoryPollSec * 1000;
 		setTimeout(() => pollFactory(cfg), wait).unref();
 	});
+}
+
+// --- Claude Code's session registry ----------------------------------------
+// A shell started in the background outlives the turn, and no hook fires while it runs or
+// when it exits. Claude Code keeps one small file per live session in ~/.claude/sessions
+// (`<pid>.json`: sessionId, cwd, status = busy | idle | shell). "shell" is exactly "the turn
+// is over but a background shell is still running", so watch that folder instead of
+// polling processes: it costs nothing until a file changes. The format is Claude Code's
+// own and undocumented — if it ever changes, this quietly reports nothing.
+
+type SessionFile = { pid?: unknown; sessionId?: unknown; cwd?: unknown; status?: unknown };
+
+/** session_id -> key name, learned from hook events (covers CLAUDE_BUTTON names). */
+const buttonBySession = new Map<string, string>();
+/** key name -> statuses of its live sessions, as last read from the registry. */
+let recordedByButton = new Map<string, Set<string>>();
+
+function backgroundShell(button: string): boolean {
+	return recordedByButton.get(button)?.has("shell") ?? false;
+}
+
+function recordedState(button: string): SessionState | undefined {
+	const seen = recordedByButton.get(button);
+	if (!seen) return undefined;
+	if (seen.has("busy")) return "busy";
+	if (seen.has("idle") || seen.has("shell")) return "idle";
+	return undefined;
+}
+
+function alive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (e) {
+		return (e as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+function readSessions(dir: string): void {
+	const next = new Map<string, Set<string>>();
+	let files: string[] = [];
+	try {
+		files = readdirSync(dir).filter((f) => f.endsWith(".json"));
+	} catch {
+		// folder gone — nothing recorded
+	}
+	for (const f of files) {
+		try {
+			const d = JSON.parse(readFileSync(join(dir, f), "utf8")) as SessionFile;
+			if (typeof d.status !== "string" || typeof d.pid !== "number" || !alive(d.pid)) continue;
+			const button =
+				(typeof d.sessionId === "string" && buttonBySession.get(d.sessionId)) || (typeof d.cwd === "string" ? basename(d.cwd) : "");
+			if (!button) continue;
+			let seen = next.get(button);
+			if (!seen) next.set(button, (seen = new Set()));
+			seen.add(d.status);
+		} catch {
+			// half-written or foreign file — the next change event reads it again
+		}
+	}
+	recordedByButton = next;
+	settleKeys("session registry");
+}
+
+function watchSessions(): void {
+	const dir = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "sessions");
+	let timer: NodeJS.Timeout | undefined;
+	const refresh = (): void => {
+		if (timer) clearTimeout(timer);
+		timer = setTimeout(() => readSessions(dir), 250); // one read per burst of writes
+	};
+	try {
+		watch(dir, refresh).on("error", (err) => log.warn(`session registry watch stopped: ${err}`));
+		log.info(`watching ${dir} for background shells`);
+	} catch (err) {
+		log.info(`no session registry at ${dir}; background shells won't be shown (${err})`);
+		return;
+	}
+	readSessions(dir);
 }
 
 function resolveButton(req: IncomingMessage, payload: HookPayload): string {
@@ -360,6 +458,7 @@ function handleEvent(req: IncomingMessage, body: string): void {
 	}
 
 	captureHostApp(req, button, payload.cwd);
+	if (payload.session_id) buttonBySession.set(payload.session_id, button);
 
 	const explicit = explicitState(req);
 	if (explicit) mainStateByButton.set(button, explicit);
@@ -369,6 +468,7 @@ function handleEvent(req: IncomingMessage, body: string): void {
 		return;
 	}
 
+	shownByButton.set(button, state);
 	const painted = setState(button, state);
 	if (painted) {
 		log.debug(`${event} -> "${button}" = ${state}`);
@@ -437,6 +537,7 @@ export function startBridge(): void {
 
 	setInterval(pruneStaleSubagents, 60_000).unref();
 	if (cfg.factoryStatusCommand) pollFactory(cfg);
+	if (cfg.backgroundShells) watchSessions();
 
 	server.on("error", (err) => log.error(`bridge error on ${cfg.host}:${cfg.port}`, err));
 	server.listen(cfg.port, cfg.host, () => {

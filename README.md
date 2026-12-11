@@ -121,6 +121,13 @@ State changes are driven by Claude Code hooks calling a small notifier script.
 A shell command that is interrupted (Esc) fires no hook, so the key stays on Shell until
 the next event — the **Busy timeout** below covers Shell too.
 
+A shell started **in the background** keeps running after Claude's turn ends. The key
+then shows Shell instead of Idle until the last background shell exits. No hook reports
+that, so the plugin watches Claude Code's own session files (`~/.claude/sessions`) — no
+polling. The same files tell a freshly restarted plugin which sessions are idle or busy,
+so keys don't sit on Disconnected until their next event. This works for sessions on
+this machine only.
+
 **Factory running** is shown two ways. While Claude itself runs a command matching
 `factoryPatterns`, the key shows Factory for that tool call. And because a factory run
 usually outlives the turn (or is started by the factory's own scheduler), the plugin
@@ -205,6 +212,7 @@ in `X-Claude-State` — so a factory script can also flag itself with `X-Claude-
 | `factoryPatterns` | `["\\barchon\\b"]` | case-insensitive regexes; a Bash/PowerShell command matching any shows **Factory** instead of **Shell** |
 | `factoryStatusCommand` | `archon workflow status --all --json` | shell command printing the factory's live runs as JSON; a finished key shows **Factory** while its repository has a `running` run. `""` turns it off. If `archon` is a shell script on Windows, wrap it: `"C:/Program Files/Git/bin/bash.exe" -c "$HOME/.local/bin/archon workflow status --all --json"` |
 | `factoryPollSec` | `15` | seconds between two status checks (minimum 5) |
+| `backgroundShells` | `true` | show **Shell** on a finished key while its session still has a background shell running |
 
 Notifier environment variables (read by `notify-streamdeck.sh`):
 

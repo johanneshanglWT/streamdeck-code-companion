@@ -36,6 +36,11 @@ export type BridgeConfig = {
 	factoryStatusCommand: string;
 	/** Seconds between two runs of `factoryStatusCommand` (minimum 5). */
 	factoryPollSec: number;
+	/**
+	 * Show "shell" on a finished key while its session still has a background shell
+	 * running, read from Claude Code's session registry (~/.claude/sessions).
+	 */
+	backgroundShells: boolean;
 };
 
 const DEFAULTS: BridgeConfig = {
@@ -43,7 +48,8 @@ const DEFAULTS: BridgeConfig = {
 	port: 8765,
 	factoryPatterns: ["\\barchon\\b"],
 	factoryStatusCommand: "archon workflow status --all --json",
-	factoryPollSec: 15
+	factoryPollSec: 15,
+	backgroundShells: true
 };
 
 export function configPath(): string {
@@ -63,7 +69,8 @@ export function loadConfig(): BridgeConfig {
 			factoryStatusCommand:
 				typeof parsed.factoryStatusCommand === "string" ? parsed.factoryStatusCommand.trim() : DEFAULTS.factoryStatusCommand,
 			factoryPollSec:
-				typeof parsed.factoryPollSec === "number" && parsed.factoryPollSec >= 5 ? parsed.factoryPollSec : DEFAULTS.factoryPollSec
+				typeof parsed.factoryPollSec === "number" && parsed.factoryPollSec >= 5 ? parsed.factoryPollSec : DEFAULTS.factoryPollSec,
+			backgroundShells: typeof parsed.backgroundShells === "boolean" ? parsed.backgroundShells : DEFAULTS.backgroundShells
 		};
 	} catch {
 		return { ...DEFAULTS };

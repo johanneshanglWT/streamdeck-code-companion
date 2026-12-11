@@ -48,8 +48,20 @@ The factory watcher (`pollFactory` in `bridge.ts`) runs `factoryStatusCommand` e
 to a key by name (last segment of `codebase_name`, or the folder behind
 `output_root/source`) or by the session's cwd. `displayState()` returns `factory` for a
 key whose own state is idle, sleep, offline or unknown while its repository is in that
-set; keys are repainted only when that answer changes. After three failed checks it
-backs off to one every 5 minutes.
+set. A repository stays in the set for 45 s after its last running run was seen
+(`FACTORY_LINGER_MS`), because a factory item is a chain of short runs with gaps
+between them. After three failed checks it backs off to one every 5 minutes.
+
+Background shells come from Claude Code's session registry: `watchSessions()` puts an
+`fs.watch` on `~/.claude/sessions` (`<pid>.json` with `sessionId`, `cwd`, `status` =
+`busy | idle | shell`) and re-reads the folder 250 ms after a change. A session is mapped
+to a key by the `session_id` seen in hook events, else by the basename of its `cwd`.
+`displayState()` returns `shell` for an idle or sleeping key whose session is recorded as
+`shell` (factory wins over it), and uses the recorded `busy`/`idle` for a key with no
+hook event yet. The file format is undocumented; anything unreadable is skipped.
+
+Both background sources repaint through `settleKeys()`, which compares against the state
+the bridge last painted (`shownByButton`) and touches a key only when it changed.
 
 `setState()` remembers the state of a name no key watches yet, so a key bound later
 shows the session as it is.
